@@ -146,6 +146,7 @@ from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
+from vllm_ascend.worker.v2.o_proj import OProjDecodeDispatch, OProjFusion
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
@@ -166,6 +167,7 @@ class NPUModelRunner(GPUModelRunner):
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
+    o_proj_fusion: OProjFusion | None = None
 
     # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized
     # backing allocation. Ascend MRV2 preserves that allocation and exposes
@@ -344,6 +346,7 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
+        self.o_proj_fusion = OProjFusion.create(vllm_config)
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -418,6 +421,13 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+        if self.o_proj_fusion is not None and not self.o_proj_fusion.bind(self):
+            self.o_proj_fusion = None
+
+    def on_target_weights_replaced(self) -> None:
+        super().on_target_weights_replaced()
+        if self.o_proj_fusion is not None:
+            self.o_proj_fusion.refresh()
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -690,6 +700,8 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        if (fusion := getattr(self, "o_proj_fusion", None)) is not None:
+            fusion.close()
         expert_offload.shutdown(self)
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:
@@ -774,6 +786,8 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
+        if self.o_proj_fusion is not None:
+            self.o_proj_fusion.prepare_graph_capture()
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)
@@ -838,7 +852,12 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        decode_step = (
+            self.o_proj_fusion.step(scheduler_output.total_num_scheduled_tokens, dummy_run, is_profile)
+            if self.o_proj_fusion is not None
+            else nullcontext()
+        )
+        with dp_coordination_context, decode_step:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
@@ -1029,6 +1048,8 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if self.o_proj_fusion is not None:
+            self.o_proj_fusion.prepare_dispatch(self, batch_state, uniform_token_count)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1352,7 +1373,10 @@ class NPUModelRunner(GPUModelRunner):
         if self._is_diffusion_gemma:
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        batch = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        if self.o_proj_fusion is not None:
+            self.o_proj_fusion.prepare_decode(self, batch, batch_desc)
+        return batch
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1882,7 +1906,8 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        return ModelAclGraphManager(
+        manager = OProjDecodeDispatch if isinstance(model_runner.o_proj_fusion, OProjFusion) else ModelAclGraphManager
+        return manager(
             vllm_config,
             device,
             cudagraph_mode,
