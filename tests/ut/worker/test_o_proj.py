@@ -61,6 +61,19 @@ class TestOProjFusion(unittest.TestCase):
         self.config = SimpleNamespace(
             mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}
         )
+        self.runner = SimpleNamespace(
+            o_proj_fusion=self.fusion,
+            compilation_config=self.config,
+            speculative_config=None,
+            pcp_manager=None,
+            _is_diffusion_gemma=False,
+        )
+
+    def graph_manager(self):
+        manager = object.__new__(o_proj.OProjDecodeDispatch)
+        manager.cudagraph_mode = self.config.cudagraph_mode
+        manager.model_runner = self.runner
+        return manager
 
     def bind(self, layer, votes=lambda value: [value, value]):
         model = SimpleNamespace(named_modules=lambda: [(layer.prefix, layer)])
@@ -108,12 +121,9 @@ class TestOProjFusion(unittest.TestCase):
         self.ctx.close.assert_called_once()
         self.assertIsNone(layer.custom_op)
 
-    def test_only_unpadded_decode_consumes_prepared_input(self):
+    def test_only_unpadded_eager_decode_consumes_prepared_input(self):
         layer = _layer()
         self.assertTrue(self.bind(layer))
-        runner = SimpleNamespace(
-            speculative_config=None, pcp_manager=None, _is_diffusion_gemma=False, compilation_config=self.config
-        )
         self.api.o_proj_allreduce.side_effect = lambda x, weight, scale, *args, out, **kw: out.copy_(scale[:, None])
         with patch.object(o_proj_allreduce, "_native_projection", return_value=(None, None)):
             for rows, prefill, padding, expected in (
@@ -132,8 +142,8 @@ class TestOProjFusion(unittest.TestCase):
                 scale = torch.arange(1, rows + 1, dtype=torch.float32)
                 x = PreparedLinearInput(torch.ones(rows, 64, dtype=torch.int8), scale, torch.bfloat16)
                 with self.subTest(rows=rows, prefill=prefill, padding=padding), self.fusion.step(rows, False, False):
-                    self.fusion.prepare_dispatch(runner, state, 1)
-                    self.fusion.prepare_decode(runner, batch, desc)
+                    self.fusion.prepare_dispatch(self.runner, state, 1)
+                    self.fusion.prepare_decode(self.runner, batch, desc)
                     out, _ = layer.custom_op.apply(x)
                     if expected:
                         torch.testing.assert_close(out, scale.bfloat16()[:, None].expand(rows, 256))
@@ -142,6 +152,30 @@ class TestOProjFusion(unittest.TestCase):
                 self.assertFalse(self.fusion.is_decode())
         self.assertEqual(self.api.o_proj_allreduce.call_count, 2)
         self.assertEqual(self.api.o_proj_allreduce.call_args.kwargs["kernel_id"], self.backend.KERNEL_ID)
+
+    def test_padded_full_graph_requires_pure_decode(self):
+        self.config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        self.assertTrue(self.bind(_layer()))
+        manager = self.graph_manager()
+        for rows, bucket, prefill in ((3, 4, False), (5, 8, False), (6, 8, False), (7, 8, False), (3, 4, True)):
+            state = SimpleNamespace(has_prefill=prefill, num_draft_tokens_np=None)
+            desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, bucket, bucket)
+            with (
+                self.subTest(rows=rows, prefill=prefill),
+                self.fusion.step(rows, False, False),
+                patch.object(o_proj.ModelAclGraphManager, "dispatch", return_value=desc),
+            ):
+                self.fusion.prepare_dispatch(self.runner, state, 1)
+                selected = manager.dispatch(rows, rows, 1, 0)
+                if prefill:
+                    self.assertEqual(selected.cg_mode, CUDAGraphMode.NONE)
+                    continue
+                self.assertIs(selected, desc)
+                batch = SimpleNamespace(
+                    num_reqs=rows, num_tokens=rows, num_tokens_after_padding=bucket, num_draft_tokens=0
+                )
+                self.fusion.prepare_decode(self.runner, batch, selected)
+                self.assertTrue(self.fusion.is_decode())
 
     def test_capture_requires_full_recording_and_resets_warmup_stream(self):
         self.config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
@@ -181,9 +215,7 @@ class TestOProjFusion(unittest.TestCase):
         for buffer, expected in zip(buffers, (5, 16, -3, 0.25, 11)):
             self.assertTrue(torch.all(buffer == expected))
 
-        manager = object.__new__(o_proj.OProjDecodeDispatch)
-        manager.model_runner = SimpleNamespace(o_proj_fusion=self.fusion)
-        manager.cudagraph_mode = CUDAGraphMode.FULL
+        manager = self.graph_manager()
         desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 4, 4)
         with (
             patch.object(o_proj.ModelAclGraphManager, "dispatch", return_value=desc),
@@ -195,7 +227,7 @@ class TestOProjFusion(unittest.TestCase):
             self.assertEqual(manager.dispatch(4, 4, 1, 0).cg_mode, CUDAGraphMode.NONE)
             self.fusion.decode.set(True)
             self.assertIs(manager.dispatch(4, 4, 1, 0), desc)
-            self.assertEqual(manager.dispatch(3, 3, 1, 0).cg_mode, CUDAGraphMode.NONE)
             self.fusion.refresh()
             self.assertIsNone(layer.custom_op)
             self.assertEqual(manager.dispatch(4, 4, 1, 0).cg_mode, CUDAGraphMode.NONE)
+            self.assertEqual(manager.dispatch(3, 3, 1, 0).cg_mode, CUDAGraphMode.NONE)

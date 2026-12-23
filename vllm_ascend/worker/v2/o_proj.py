@@ -41,8 +41,7 @@ class OProjFusion:
             or config.model_config.enable_sleep_mode
             or compilation.mode not in (CompilationMode.NONE, CompilationMode.VLLM_COMPILE)
             or (graph_mode == CUDAGraphMode.NONE and compilation.mode != CompilationMode.NONE)
-            # The full batch must match the replay shape. Fault recovery also
-            # requires every graph to accept dummy verification batches.
+            # Fault recovery requires every graph to accept dummy verification batches.
             or (
                 graph_mode != CUDAGraphMode.NONE
                 and (
@@ -225,13 +224,14 @@ class OProjFusion:
             config.mode == CompilationMode.NONE
             and config.cudagraph_mode == CUDAGraphMode.NONE
             and desc.cg_mode == CUDAGraphMode.NONE
+            and batch.num_tokens == batch.num_tokens_after_padding
+        )
+        full = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and batch.num_tokens_after_padding == desc.num_tokens <= self.max_batch_size
         )
         # A graph-mode miss must use the native path on the serving stream.
-        self.decode.set(
-            (eager or desc.cg_mode == CUDAGraphMode.FULL)
-            and batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
-            and batch.num_draft_tokens == 0
-        )
+        self.decode.set((eager or full) and batch.num_reqs == batch.num_tokens and batch.num_draft_tokens == 0)
 
     def prepare_graph_capture(self) -> None:
         if self.ops:
@@ -275,10 +275,11 @@ class OProjDecodeDispatch(ModelAclGraphManager):
         fusion = self.model_runner.o_proj_fusion
         # Replay bypasses the Python operator. A prompt tail can look like decode,
         # and an invalidated graph still holds the address of the old HCCL window.
+        # Projection and TP reduction are row-wise, so padding does not affect live rows.
         if (
             desc.cg_mode != CUDAGraphMode.FULL
             or not 1 <= desc.num_tokens <= fusion.max_batch_size
-            or (fusion.is_decode() and num_reqs == num_tokens == desc.num_tokens)
+            or (fusion.is_decode() and num_reqs == num_tokens <= desc.num_tokens)
         ):
             return desc
         if self.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE:
